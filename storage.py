@@ -70,6 +70,11 @@ class FlashStorage:
                 block_id  INTEGER,
                 next_off  INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS recovery_status (
+                id         INTEGER PRIMARY KEY CHECK (id = 1),
+                active     INTEGER NOT NULL DEFAULT 0,
+                next_block INTEGER NOT NULL DEFAULT 0
+            );
             CREATE TABLE IF NOT EXISTS stats (
                 key   TEXT PRIMARY KEY,
                 value INTEGER NOT NULL
@@ -95,18 +100,32 @@ class FlashStorage:
                     )
             c.execute("INSERT INTO gc_status(id, active, next_off) VALUES (1,0,0)")
             c.execute(
+                "INSERT INTO recovery_status(id, active, next_block) VALUES (1,0,0)"
+            )
+            c.execute(
                 "INSERT INTO stats(key,value) VALUES ('host_writes',0)"
             )
             c.execute(
                 "INSERT INTO stats(key,value) VALUES ('relocation_writes',0)"
             )
             self._log("INIT", "虚拟闪存卷初始化：6 块 × 4 页，16 个逻辑页")
+        # 状态单行在任何库（含升级前的旧库）上都必须存在，缺失则补默认行
+        c.execute(
+            "INSERT OR IGNORE INTO gc_status(id, active, next_off) VALUES (1,0,0)"
+        )
+        c.execute(
+            "INSERT OR IGNORE INTO recovery_status(id, active, next_block)"
+            " VALUES (1,0,0)"
+        )
         c.commit()
 
     def reset(self) -> None:
         """清空全部数据并重新初始化（用于演练/测试）。"""
         c = self.conn
-        for table in ("logs", "mappings", "pages", "blocks", "gc_status", "stats"):
+        for table in (
+            "logs", "mappings", "pages", "blocks",
+            "gc_status", "recovery_status", "stats",
+        ):
             c.execute(f"DELETE FROM {table}")
         c.commit()
         self._init_schema()
@@ -141,6 +160,11 @@ class FlashStorage:
             "SELECT * FROM gc_status WHERE id=1"
         ).fetchone()
 
+    def _recovery(self) -> sqlite3.Row:
+        return self.conn.execute(
+            "SELECT * FROM recovery_status WHERE id=1"
+        ).fetchone()
+
     def _free_pages(self, exclude_block: int | None = None) -> list[sqlite3.Row]:
         """返回空白物理页（可排除回收块），按 ppn 升序，即最先分配低号页。"""
         if exclude_block is None:
@@ -162,18 +186,51 @@ class FlashStorage:
 
     # ---- 读 --------------------------------------------------------------
     def read_page(self, lpn: int) -> dict:
+        """读取逻辑页最近成功写入的值。
+
+        读来源有两种，返回字段 source 标明：
+        - MAPPING：LPN→PPN 映射仍在，沿映射取当前 VALID 页；
+        - TAG：映射丢失（重建期间尚未扫到该块等），改由物理页上的 LPN
+          标签找到该 LPN 当前唯一的 VALID 页。
+        """
         self._check_lpn(lpn)
-        row = self.conn.execute(
+        c = self.conn
+        row = c.execute(
             "SELECT p.ppn, p.content, p.state FROM mappings m "
             "JOIN pages p ON p.ppn = m.ppn WHERE m.lpn=?",
             (lpn,),
         ).fetchone()
-        if row is None:
+        if row is not None:
+            if row["state"] != VALID:
+                # 理论上不会发生：映射始终指向 VALID 页
+                raise FlashError(
+                    f"逻辑页 {lpn} 的映射不一致（物理页状态 {row['state']}）"
+                )
+            return {
+                "lpn": lpn,
+                "ppn": row["ppn"],
+                "content": row["content"],
+                "source": "MAPPING",
+            }
+        # 映射缺失：退回物理页标签（每个 LPN 在物理层至多有一个 VALID 页）
+        tagged = c.execute(
+            "SELECT ppn, content FROM pages "
+            "WHERE lpn=? AND state=? ORDER BY ppn LIMIT 1",
+            (lpn, VALID),
+        ).fetchone()
+        if tagged is None:
             raise FlashError(f"逻辑页 {lpn} 尚未写入，无内容可读")
-        if row["state"] != VALID:
-            # 理论上不会发生：映射始终指向 VALID 页
-            raise FlashError(f"逻辑页 {lpn} 的映射不一致（物理页状态 {row['state']}）")
-        return {"lpn": lpn, "ppn": row["ppn"], "content": row["content"]}
+        self._log(
+            "READ-TAG",
+            f"读取 LPN{lpn}：映射缺失，经物理页标签定位到 PPN{tagged['ppn']}",
+        )
+        c.commit()
+        return {
+            "lpn": lpn,
+            "ppn": tagged["ppn"],
+            "content": tagged["content"],
+            "source": "TAG",
+        }
 
     # ---- 主机写 ----------------------------------------------------------
     def write_host(self, lpn: int, content: str) -> dict:
@@ -201,6 +258,13 @@ class FlashStorage:
             "JOIN pages p ON p.ppn=m.ppn WHERE m.lpn=?",
             (lpn,),
         ).fetchone()
+        if old is None:
+            # 映射丢失/重建中：按物理页标签找回该 LPN 当前 VALID 页
+            old = c.execute(
+                "SELECT ppn, block_id, state FROM pages "
+                "WHERE lpn=? AND state=? ORDER BY ppn LIMIT 1",
+                (lpn, VALID),
+            ).fetchone()
         old_in_reclaim = bool(
             gc_active and old is not None and old["block_id"] == reclaim_block
         )
@@ -331,9 +395,11 @@ class FlashStorage:
                 "UPDATE pages SET state=?, lpn=?, content=? WHERE ppn=?",
                 (VALID, page["lpn"], page["content"], dest["ppn"]),
             )
+            # upsert：映射丢失的重建期间，搬迁的 LPN 可能尚无映射
             c.execute(
-                "UPDATE mappings SET ppn=? WHERE lpn=?",
-                (dest["ppn"], page["lpn"]),
+                "INSERT INTO mappings(lpn,ppn) VALUES(?,?) "
+                "ON CONFLICT(lpn) DO UPDATE SET ppn=excluded.ppn",
+                (page["lpn"], dest["ppn"]),
             )
             c.execute(
                 "UPDATE pages SET state=?, lpn=NULL, content=NULL WHERE ppn=?",
@@ -405,11 +471,177 @@ class FlashStorage:
         c.commit()
         return result
 
+    # ---- 逻辑页映射丢失与在线重建 ----------------------------------------
+    def lose_mappings(self) -> dict:
+        """模拟映射表丢失：清空 mappings，物理页标签/状态全部保留。
+
+        已写入的逻辑页仍可凭物理页上的 LPN 标签读出；重建进度从头开始，
+        进度持久化在 recovery_status，重启后接着扫。
+        """
+        c = self.conn
+        lost = c.execute("SELECT COUNT(*) FROM mappings").fetchone()[0]
+        c.execute("DELETE FROM mappings")
+        c.execute(
+            "UPDATE recovery_status SET active=1, next_block=0 WHERE id=1"
+        )
+        valid_pages = c.execute(
+            "SELECT COUNT(*) FROM pages WHERE state=?", (VALID,)
+        ).fetchone()[0]
+        self._log(
+            "MAP-LOSS",
+            f"逻辑页映射表丢失：清空 {lost} 条映射，物理页标签保留"
+            f"（现存 {valid_pages} 个有效页），启动在线重建，从 B0 开始扫描",
+        )
+        c.commit()
+        return {
+            "lost_mappings": lost,
+            "valid_pages": valid_pages,
+            "next_block": 0,
+        }
+
+    def recovery_step(self) -> dict:
+        """重建推进一步：最多扫描一个尚未扫描的擦除块。
+
+        扫描块内每个 VALID 物理页，按其 LPN 标签重建映射；
+        若该 LPN 已有映射（扫描期间被改写/搬迁产生了更新的页），
+        则保留更新的映射，并校验旧映射没有错误指向本页。
+        """
+        c = self.conn
+        rec = self._recovery()
+        if not rec["active"]:
+            self._log("RECOVER", "重建请求：映射未丢失，无需重建")
+            c.commit()
+            return {
+                "action": "idle_not_needed",
+                "message": "映射表完好，无需重建",
+            }
+
+        block_id = rec["next_block"]
+        if block_id >= BLOCK_COUNT:
+            # 全部块已扫完：做最终一致性校验并收尾
+            return self._finish_recovery()
+
+        pages = c.execute(
+            "SELECT * FROM pages WHERE block_id=? ORDER BY page_in_block",
+            (block_id,),
+        ).fetchall()
+        rebuilt = 0
+        skipped_stale = 0
+        for p in pages:
+            if p["state"] != VALID:
+                continue
+            existing = c.execute(
+                "SELECT ppn FROM mappings WHERE lpn=?", (p["lpn"],)
+            ).fetchone()
+            if existing is None:
+                c.execute(
+                    "INSERT INTO mappings(lpn,ppn) VALUES(?,?)",
+                    (p["lpn"], p["ppn"]),
+                )
+                rebuilt += 1
+            elif existing["ppn"] != p["ppn"]:
+                # 扫描期间该 LPN 已被改写/搬迁，当前页已失效，保留新映射
+                skipped_stale += 1
+                self._log(
+                    "RECOVER-SKIP",
+                    f"B{block_id} 内 PPN{p['ppn']}(LPN{p['lpn']}) "
+                    f"已被更新的 PPN{existing['ppn']} 取代，保留新映射",
+                )
+        next_block = block_id + 1
+        c.execute(
+            "UPDATE recovery_status SET next_block=? WHERE id=1",
+            (next_block,),
+        )
+        result = {
+            "action": "scanned",
+            "block_id": block_id,
+            "rebuilt": rebuilt,
+            "skipped_stale": skipped_stale,
+            "next_block": next_block,
+            "scanned_blocks": next_block,
+            "total_blocks": BLOCK_COUNT,
+        }
+        if next_block >= BLOCK_COUNT:
+            self._log(
+                "RECOVER-SCAN",
+                f"扫描 B{block_id} 完成：重建 {rebuilt} 条映射、"
+                f"{skipped_stale} 个过期页跳过；{BLOCK_COUNT} 个块已全部扫完，"
+                "下一步执行一致性校验",
+            )
+            result["message"] = (
+                f"扫描 B{block_id} 完成（重建 {rebuilt} 条、"
+                f"跳过过期页 {skipped_stale} 个），下一步执行一致性校验"
+            )
+        else:
+            self._log(
+                "RECOVER-SCAN",
+                f"扫描 B{block_id} 完成：重建 {rebuilt} 条映射、"
+                f"{skipped_stale} 个过期页跳过，下次从 B{next_block} 继续",
+            )
+            result["message"] = (
+                f"扫描 B{block_id} 完成（重建 {rebuilt} 条、"
+                f"跳过过期页 {skipped_stale} 个），下次从 B{next_block} 继续"
+            )
+        c.commit()
+        return result
+
+    def _finish_recovery(self) -> dict:
+        """全部块扫完后的收尾：校验映射与当前 VALID 物理页一一对应。"""
+        c = self.conn
+        valid_rows = c.execute(
+            "SELECT ppn, lpn FROM pages WHERE state=?", (VALID,)
+        ).fetchall()
+        mapping_rows = c.execute("SELECT lpn, ppn FROM mappings").fetchall()
+        valid_by_ppn = {r["ppn"]: r["lpn"] for r in valid_rows}
+        map_by_lpn = {r["lpn"]: r["ppn"] for r in mapping_rows}
+
+        problems = []
+        # 1) 每条映射都必须指向一个 VALID 页，且页标签就是该 LPN
+        for lpn, ppn in map_by_lpn.items():
+            if ppn not in valid_by_ppn:
+                problems.append(f"LPN{lpn} 的映射指向非有效页 PPN{ppn}")
+            elif valid_by_ppn[ppn] != lpn:
+                problems.append(
+                    f"LPN{lpn} 映射到 PPN{ppn}，但该页标签是 LPN{valid_by_ppn[ppn]}"
+                )
+        # 2) 每个 VALID 页都必须有且仅有一条指向它的映射
+        for ppn, lpn in valid_by_ppn.items():
+            if lpn not in map_by_lpn:
+                problems.append(f"PPN{ppn}(LPN{lpn}) 是有效页但缺少映射")
+            elif map_by_lpn[lpn] != ppn:
+                problems.append(
+                    f"PPN{ppn}(LPN{lpn}) 与映射 PPN{map_by_lpn[lpn]} 不一致"
+                )
+        if problems:
+            self._log("RECOVER-ERROR", "重建一致性校验失败：" + "；".join(problems))
+            c.commit()
+            raise FlashError("映射重建一致性校验失败：" + "；".join(problems))
+
+        c.execute(
+            "UPDATE recovery_status SET active=0, next_block=? WHERE id=1",
+            (BLOCK_COUNT,),
+        )
+        result = {
+            "action": "recovered",
+            "finished": True,
+            "mapping_count": len(map_by_lpn),
+            "valid_page_count": len(valid_by_ppn),
+            "message": (
+                f"映射重建完成：{len(map_by_lpn)} 条映射与 "
+                f"{len(valid_by_ppn)} 个有效物理页一一对应，校验通过"
+            ),
+        }
+        self._log("RECOVER-DONE", result["message"])
+        c.commit()
+        return result
+
     # ---- 快照 ------------------------------------------------------------
     def state(self) -> dict:
         c = self.conn
         gc = self._gc()
         blocks = []
+        rec = self._recovery()
+        recovery_active = bool(rec["active"])
         for b in range(BLOCK_COUNT):
             pages = [
                 dict(r)
@@ -421,7 +653,15 @@ class FlashStorage:
             erases = c.execute(
                 "SELECT erases FROM blocks WHERE block_id=?", (b,)
             ).fetchone()[0]
-            blocks.append({"block_id": b, "erases": erases, "pages": pages})
+            blocks.append(
+                {
+                    "block_id": b,
+                    "erases": erases,
+                    "pages": pages,
+                    # 重建扫描进度：已扫过的块号 < next_block
+                    "recovered_scanned": (not recovery_active) or b < rec["next_block"],
+                }
+            )
 
         lpns = []
         for lpn in range(LPN_COUNT):
@@ -430,13 +670,31 @@ class FlashStorage:
                 "JOIN pages p ON p.ppn=m.ppn WHERE m.lpn=?",
                 (lpn,),
             ).fetchone()
-            lpns.append(
-                {
-                    "lpn": lpn,
-                    "ppn": row["ppn"] if row else None,
-                    "content": row["content"] if row else None,
-                }
-            )
+            if row is not None:
+                lpns.append(
+                    {
+                        "lpn": lpn,
+                        "ppn": row["ppn"],
+                        "content": row["content"],
+                        "source": "MAPPING",
+                    }
+                )
+            else:
+                # 映射丢失/重建中：回退到物理页 LPN 标签
+                tagged = c.execute(
+                    "SELECT ppn, content FROM pages "
+                    "WHERE lpn=? AND state=? ORDER BY ppn LIMIT 1",
+                    (lpn, VALID),
+                ).fetchone()
+                lpns.append(
+                    {
+                        "lpn": lpn,
+                        "ppn": tagged["ppn"] if tagged else None,
+                        "content": tagged["content"] if tagged else None,
+                        # 有物理标签可读但映射缺失：标 TAG；从未写入：None
+                        "source": "TAG" if tagged else None,
+                    }
+                )
 
         free_pages = self._free_pages()
         return {
@@ -454,6 +712,15 @@ class FlashStorage:
                 "active": bool(gc["active"]),
                 "block_id": gc["block_id"],
                 "next_off": gc["next_off"],
+            },
+            "recovery": {
+                "active": recovery_active,
+                "next_block": rec["next_block"],
+                "scanned_blocks": min(rec["next_block"], BLOCK_COUNT),
+                "total_blocks": BLOCK_COUNT,
+                "mapping_count": c.execute(
+                    "SELECT COUNT(*) FROM mappings"
+                ).fetchone()[0],
             },
             "stats": {
                 "host_writes": self._stat("host_writes"),

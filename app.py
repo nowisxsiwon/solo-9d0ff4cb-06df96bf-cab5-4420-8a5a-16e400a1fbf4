@@ -89,7 +89,13 @@ def create_app(db_path: str | None = None) -> Flask:
             result = storage.read_page(lpn)
         except FlashError as exc:
             return _handle_error(exc)
-        msg = f"读回 LPN{lpn}（物理页 PPN{result['ppn']}）最近成功写入的内容：{result['content']}"
+        source_text = (
+            "LPN→PPN 映射" if result["source"] == "MAPPING" else "物理页标签"
+        )
+        msg = (
+            f"读回 LPN{lpn}（经{source_text}定位到 PPN{result['ppn']}）"
+            f"最近成功写入的内容：{result['content']}"
+        )
         if request.headers.get("Accept") == "application/json":
             return jsonify({"ok": True, "result": result, "message": msg})
         from flask import flash
@@ -109,6 +115,40 @@ def create_app(db_path: str | None = None) -> Flask:
         from flask import flash
 
         flash(info["message"], "ok" if info.get("action") != "idle_no_candidate" else "warn")
+        return redirect(url_for("index"))
+
+    @app.route("/recover/lose", methods=["POST"])
+    def recover_lose():
+        with write_lock:
+            try:
+                info = storage.lose_mappings()
+            except FlashError as exc:
+                return _handle_error(exc)
+        msg = (
+            f"已模拟映射丢失：清空 {info['lost_mappings']} 条 LPN→PPN 映射，"
+            f"物理页标签全部保留（{info['valid_pages']} 个有效页）；"
+            "读写不受影响，重建从 B0 开始，每次推进一步只扫一个块"
+        )
+        if request.headers.get("Accept") == "application/json":
+            return jsonify({"ok": True, "info": info, "message": msg})
+        from flask import flash
+
+        flash(msg, "warn")
+        return redirect(url_for("index"))
+
+    @app.route("/recover/step", methods=["POST"])
+    def recover_step():
+        with write_lock:
+            try:
+                info = storage.recovery_step()
+            except FlashError as exc:
+                return _handle_error(exc)
+        if request.headers.get("Accept") == "application/json":
+            return jsonify({"ok": True, "info": info})
+        from flask import flash
+
+        kind = "warn" if info.get("action") == "idle_not_needed" else "ok"
+        flash(info["message"], kind)
         return redirect(url_for("index"))
 
     @app.route("/reset", methods=["POST"])
